@@ -14,30 +14,22 @@ jobs:
 
     - name: Prepare Project
       run: |
-        rm -rf project
-        mkdir -p project
+        set -euo pipefail
+        rm -rf project && mkdir -p project
 
         ZIP_FILE=$(find . -maxdepth 1 -iname "*.zip" | head -n 1)
         if [ -z "$ZIP_FILE" ]; then
           echo "错误：没找到 zip 压缩包"
           exit 1
         fi
-
         unzip -q -o "$ZIP_FILE" -d project
 
         SETTINGS=$(find project -name "settings.gradle.kts" -o -name "settings.gradle" | head -n 1)
-        if [ -n "$SETTINGS" ]; then
-          PROJ_DIR=$(dirname "$SETTINGS")
-        else
-          BUILD_FILE=$(find project -name "build.gradle.kts" -o -name "build.gradle" | head -n 1)
-          PROJ_DIR=$(dirname "$BUILD_FILE")
-        fi
-
-        if [ -z "$PROJ_DIR" ] || [ "$PROJ_DIR" = "." ]; then
-          echo "错误：没有找到 Gradle 工程目录"
+        if [ -z "$SETTINGS" ]; then
+          echo "错误：没找到 settings.gradle"
           exit 1
         fi
-
+        PROJ_DIR=$(dirname "$SETTINGS")
         echo "找到工程目录: $PROJ_DIR"
         echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
 
@@ -47,13 +39,21 @@ jobs:
         # 强制版本号 1.0.0 / versionCode 1
         find "$PROJ_DIR" -name "build.gradle*" -exec sed -i -E "s/versionName[[:space:]]*=?[[:space:]]*[\"'][^\"']*[\"']/versionName = \"1.0.0\"/g; s/versionCode[[:space:]]*=?[[:space:]]*[0-9]+/versionCode = 1/g" {} + || true
 
-        # 强制应用名称为 CLbox
-        find "$PROJ_DIR" -name "strings.xml" -exec sed -i -E 's|<string name="app_name">[^<]*</string>|<string name="app_name">CLbox</string>|g' {} + || true
-        find "$PROJ_DIR" -name "AndroidManifest.xml" -exec sed -i -E 's/android:label="[^"]*"/android:label="CLbox"/g' {} + || true
+        # 强制应用名称为 CLbox（只改 strings.xml，不再动 manifest 的 android:label）
+        find "$PROJ_DIR" -name "strings.xml" -exec sed -i -E 's|(<string name="app_name">)[^<]*(</string>)|\1CLbox\2|g' {} + || true
 
-        if [ -n "$ANDROID_HOME" ]; then
+        if [ -n "${ANDROID_HOME:-}" ]; then
           echo "sdk.dir=$ANDROID_HOME" > "$PROJ_DIR/local.properties"
         fi
+
+        echo "::group::打印关键构建文件（排查用）"
+        echo "--- settings.gradle* ---"
+        cat "$SETTINGS" || true
+        echo "--- 根 build.gradle* ---"
+        find "$PROJ_DIR" -maxdepth 1 -name "build.gradle*" -exec cat {} + || true
+        echo "--- app/build.gradle* ---"
+        find "$PROJ_DIR/app" -maxdepth 1 -name "build.gradle*" -exec cat {} + || true
+        echo "::endgroup::"
 
     - name: Set up JDK 17
       uses: actions/setup-java@v4
@@ -63,6 +63,7 @@ jobs:
 
     - name: Install Gradle 8.9
       run: |
+        set -euo pipefail
         curl -fsSL https://services.gradle.org/distributions/gradle-8.9-bin.zip -o /tmp/gradle.zip || \
         curl -fsSL https://mirrors.cloud.tencent.com/gradle/gradle-8.9-bin.zip -o /tmp/gradle.zip
         unzip -q /tmp/gradle.zip -d /tmp
@@ -70,7 +71,9 @@ jobs:
 
     - name: Accept Android Licenses
       run: |
-        yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+        if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+        fi
 
     - name: Build with Gradle
       run: |
@@ -98,13 +101,37 @@ jobs:
         EOF
 
         cd "$PROJ_DIR"
-        /tmp/gradle-8.9/bin/gradle assembleDebug --no-daemon --stacktrace --init-script /tmp/init.gradle
+
+        # 关键：先 clean，再用 --info 打印完整 Kotlin 编译日志
+        # 把日志同时写到文件，方便在 artifact 或日志里查看
+        /tmp/gradle-8.9/bin/gradle clean assembleDebug \
+          --no-daemon \
+          --stacktrace \
+          --info \
+          --no-configuration-cache \
+          --init-script /tmp/init.gradle 2>&1 | tee gradle-build.log
+
+        # 如果上面失败，把 Kotlin 编译错误单独摘出来打印一遍（防止被 --info 淹没）
+        if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+          echo "::error::Gradle 构建失败，以下是 Kotlin 编译错误详情："
+          grep -E "^e: |Compilation error|Unresolved reference|Cannot access|Type mismatch|No value passed" gradle-build.log || echo "（未匹配到典型 Kotlin 错误行，请查看完整 gradle-build.log）"
+          exit 1
+        fi
+
+    - name: Upload Gradle Log (on failure)
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: gradle-build-log
+        path: ${{ env.PROJ_DIR }}/gradle-build.log
+        if-no-files-found: warn
 
     - name: Rename APK
       run: |
-        APK=$(find "$PROJ_DIR" -name "*.apk" | head -n 1)
+        set -euo pipefail
+        APK=$(find "$PROJ_DIR" -path "*/build/outputs/apk/debug/*.apk" ! -name "*Test*" | head -n 1)
         if [ -z "$APK" ]; then
-          echo "错误：没有生成 APK"
+          echo "错误：没有生成 Debug APK"
           exit 1
         fi
         cp "$APK" "$GITHUB_WORKSPACE/CLbox-1.0.0.apk"
@@ -115,3 +142,4 @@ jobs:
       with:
         name: CLbox-1.0.0
         path: CLbox-1.0.0.apk
+        if-no-files-found: error
