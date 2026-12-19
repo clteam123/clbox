@@ -1,0 +1,75 @@
+name: Build CLbox 1.0.0
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Extract and Patch Project
+      run: |
+        mkdir -p project
+        ZIP_FILE=$(find . -maxdepth 1 -iname "*.zip" | head -n 1)
+        if [ -z "$ZIP_FILE" ]; then
+          echo "未找到ZIP文件"
+          exit 1
+        fi
+        unzip -q -o "$ZIP_FILE" -d project
+        GRADLEW=$(find project -name "gradlew" | head -n 1)
+        if [ -n "$GRADLEW" ]; then
+          PROJ_DIR=$(dirname "$GRADLEW")
+        else
+          PROJ_DIR="project"
+        fi
+        echo "PROJ_DIR=$PROJ_DIR" >> $GITHUB_ENV
+        chmod +x "$PROJ_DIR/gradlew" || true
+        sed -i 's/\r$//' "$PROJ_DIR/gradlew" || true
+
+        # 强制版本号为 1.0.0 / 1
+        find "$PROJ_DIR" -name "build.gradle*" -exec sed -i -E "s/versionName[[:space:]]*=?[[:space:]]*['\"][^'\"]*['\"]/versionName = \"1.0.0\"/g; s/versionCode[[:space:]]*=?[[:space:]]*[0-9]+/versionCode = 1/g" {} + || true
+
+        # 强制应用名称为 CLbox
+        find "$PROJ_DIR" -name "strings.xml" -exec sed -i -E 's|<string name="app_name">[^<]*</string>|<string name="app_name">CLbox</string>|g' {} + || true
+        find "$PROJ_DIR" -name "AndroidManifest.xml" -exec sed -i -E 's/android:label="[^"]*"/android:label="CLbox"/g' {} + || true
+
+        if [ -n "$ANDROID_HOME" ]; then
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJ_DIR/local.properties"
+        fi
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '17'
+
+    - name: Build with Gradle
+      run: |
+        cd "$PROJ_DIR"
+        if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+          ./gradlew assembleDebug --no-daemon --stacktrace
+        else
+          gradle assembleDebug --no-daemon --stacktrace
+        fi
+
+    - name: Rename APK
+      run: |
+        cd "$PROJ_DIR"
+        APK=$(find . -name "*.apk" | head -n 1)
+        if [ -z "$APK" ]; then
+          echo "未生成APK"
+          exit 1
+        fi
+        cp "$APK" "$GITHUB_WORKSPACE/CLbox-1.0.0.apk"
+        ls -lh "$GITHUB_WORKSPACE/CLbox-1.0.0.apk"
+
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: CLbox-1.0.0
+        path: CLbox-1.0.0.apk
