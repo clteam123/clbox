@@ -36,24 +36,28 @@ jobs:
         chmod +x "$PROJ_DIR/gradlew" 2>/dev/null || true
         sed -i 's/\r$//' "$PROJ_DIR/gradlew" 2>/dev/null || true
 
-        # 强制版本号 1.0.0 / versionCode 1
-        find "$PROJ_DIR" -name "build.gradle*" -exec sed -i -E "s/versionName[[:space:]]*=?[[:space:]]*[\"'][^\"']*[\"']/versionName = \"1.0.0\"/g; s/versionCode[[:space:]]*=?[[:space:]]*[0-9]+/versionCode = 1/g" {} + || true
-
-        # 强制应用名称为 CLbox（只改 strings.xml，不再动 manifest 的 android:label）
+        # 强制应用名称为 CLbox
         find "$PROJ_DIR" -name "strings.xml" -exec sed -i -E 's|(<string name="app_name">)[^<]*(</string>)|\1CLbox\2|g' {} + || true
+
+        # --- 自动修复 Kotlin 编译错误 ---
+        ELASTIC_FILE=$(find "$PROJ_DIR" -name "ElasticScrollView.kt" | head -n 1)
+        if [ -n "$ELASTIC_FILE" ]; then
+          echo "修复 ElasticScrollView.kt: $ELASTIC_FILE"
+          sed -i 's/fillViewport = true/isFillViewport = true/g; s/fillViewport=true/isFillViewport=true/g' "$ELASTIC_FILE"
+        fi
+
+        MAIN_FILE=$(find "$PROJ_DIR" -name "MainActivity.kt" | head -n 1)
+        if [ -n "$MAIN_FILE" ]; then
+          echo "修复 MainActivity.kt: $MAIN_FILE"
+          sed -i 's/singleLine = true/maxLines = 1/g; s/singleLine=true/maxLines = 1/g; s/singleLine = false/maxLines = Int.MAX_VALUE/g; s/singleLine=false/maxLines = Int.MAX_VALUE/g' "$MAIN_FILE"
+          grep -q "import android.view.ViewGroup.LayoutParams" "$MAIN_FILE" || sed -i '1i import android.view.ViewGroup.LayoutParams' "$MAIN_FILE"
+          grep -q "import android.view.ViewGroup" "$MAIN_FILE" || sed -i '1i import android.view.ViewGroup' "$MAIN_FILE"
+        fi
+        # --------------------------------
 
         if [ -n "${ANDROID_HOME:-}" ]; then
           echo "sdk.dir=$ANDROID_HOME" > "$PROJ_DIR/local.properties"
         fi
-
-        echo "::group::打印关键构建文件（排查用）"
-        echo "--- settings.gradle* ---"
-        cat "$SETTINGS" || true
-        echo "--- 根 build.gradle* ---"
-        find "$PROJ_DIR" -maxdepth 1 -name "build.gradle*" -exec cat {} + || true
-        echo "--- app/build.gradle* ---"
-        find "$PROJ_DIR/app" -maxdepth 1 -name "build.gradle*" -exec cat {} + || true
-        echo "::endgroup::"
 
     - name: Set up JDK 17
       uses: actions/setup-java@v4
@@ -101,30 +105,7 @@ jobs:
         EOF
 
         cd "$PROJ_DIR"
-
-        # 关键：先 clean，再用 --info 打印完整 Kotlin 编译日志
-        # 把日志同时写到文件，方便在 artifact 或日志里查看
-        /tmp/gradle-8.9/bin/gradle clean assembleDebug \
-          --no-daemon \
-          --stacktrace \
-          --info \
-          --no-configuration-cache \
-          --init-script /tmp/init.gradle 2>&1 | tee gradle-build.log
-
-        # 如果上面失败，把 Kotlin 编译错误单独摘出来打印一遍（防止被 --info 淹没）
-        if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-          echo "::error::Gradle 构建失败，以下是 Kotlin 编译错误详情："
-          grep -E "^e: |Compilation error|Unresolved reference|Cannot access|Type mismatch|No value passed" gradle-build.log || echo "（未匹配到典型 Kotlin 错误行，请查看完整 gradle-build.log）"
-          exit 1
-        fi
-
-    - name: Upload Gradle Log (on failure)
-      if: failure()
-      uses: actions/upload-artifact@v4
-      with:
-        name: gradle-build-log
-        path: ${{ env.PROJ_DIR }}/gradle-build.log
-        if-no-files-found: warn
+        /tmp/gradle-8.9/bin/gradle clean assembleDebug --no-daemon --stacktrace --init-script /tmp/init.gradle
 
     - name: Rename APK
       run: |
